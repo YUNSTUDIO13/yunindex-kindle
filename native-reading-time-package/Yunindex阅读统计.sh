@@ -3,7 +3,10 @@
 # Author: YUNSTUDIO13
 # Icon: /mnt/us/reading-time/ui/cover.png
 #
-# Yunindex阅读统计 v2.4.2 (2026-09-08: 计数制 flash，少闪不糊) · 双页（dashboard + ranking）launcher
+# Yunindex阅读统计 v2.5.4 (2026-12-10: cc.db 列名探测 + 日均实际阅读天数 + 读完阈值99) · 双页（dashboard + ranking）launcher
+# v2.5.4：① cc.db ASIN 列名启动探测（真机 p_cdeKey，无 cdeKey）——修复 backfill 静默 no-op 与 .cc_prog 恒空；
+#   ② 排行单本日均 / 指标页本月日均分母改「seconds>0 的不同日期数」；③ 读完阈值 100→99（原始值 ≥98.5）；
+#   ④ 回填只升不降、finished 永不降级；⑤ 在读/读完按书名互斥计数；⑥ 缓存升版 v5/d3/b3。
 # v2.4.2：① 渲染 commit 统一走 commit_screen()——每 FLASH_EVERY(=5) 次渲染强制 -f 清残影一次，
 #      其余无闪 GC16（Kindle 原生书籍「每 N 翻页一闪」同款；闪屏频率 100%→20%，残影有界）
 #      ② 退出反馈由全屏 flash 改为 × 按钮区局部反色黑块（DU 波形 ~0.15s，不闪全屏）
@@ -577,6 +580,19 @@ archive_old_rows
 # 进度回填（v13.1 R27 补回旧版机制）：从 Kindle 系统库 cc.db 读每本书真实进度，
 # 回填 tsv 的 status/progress 字段（旧 4 列 tsv 或 progress 缺失时兜底）。
 CC_DB="/var/local/cc.db"
+# v2.5-fix2：Entries 列名一次性探测（全局复用，backfill/dump/主链路共用，只花 1 次 sqlite3）。
+#   背景：真机 KPW6/Vera 5.19.03 的 ASIN 列名是 p_cdeKey，**没有 cdeKey**
+#   （CHANGELOG 16.1 真机日志「no such column: cdeKey」实证；17.1 探测结果 CDE=p_cdeKey）。
+#   v2.5 的 backfill_progress 与 v2.5.3 的 dump_cc_progress 写死 cdeKey → 真机整条 SQL
+#   报错且被 2>/dev/null 吞掉 → 回填退化为 no-op、指标页「读完」兜底恒为空。
+CC_ASIN_COL=""; CC_TITLE_COL=""; CC_COLS=""
+if command -v sqlite3 >/dev/null 2>&1 && [ -r "$CC_DB" ]; then
+    CC_COLS="$(sqlite3 "$CC_DB" "PRAGMA table_info(Entries)" 2>/dev/null | awk -F'|' '{print $2}')"
+    CC_ASIN_COL="$(printf '%s\n' "$CC_COLS" | grep -ixE 'cdeKey|p_cdeKey|asin' | head -1)"
+    CC_TITLE_COL="$(printf '%s\n' "$CC_COLS" | grep -ixE 'p_titles_0_nominal|p_titles_0|title' | head -1)"
+fi
+[ -n "$CC_ASIN_COL" ] || CC_ASIN_COL="p_cdeKey"
+[ -n "$CC_TITLE_COL" ] || CC_TITLE_COL="p_titles_0_nominal"
 PROGRESS_CACHE="$BASE/.progress_cache"
 backfill_progress() {
     [ -r "$CC_DB" ] && command -v sqlite3 >/dev/null 2>&1 || return 0
@@ -585,7 +601,7 @@ backfill_progress() {
     BF_KEY="$BASE/.backfill_key"
     _bf_now=$(wc -l < "$DATA" 2>/dev/null | tr -d ' ')
     _bf_cc=$(stat -c '%Y %s' "$CC_DB" 2>/dev/null || stat -f '%m %z' "$CC_DB" 2>/dev/null)
-    _bf_key="${_bf_now}|${_bf_cc}"
+    _bf_key="b3|${_bf_now}|${_bf_cc}"   # v2.5-fix2：b3=列名探测修复，强制再全量重校正一次（b2 在真机从未跑成功）
     if [ -f "$BF_KEY" ] && [ "$(cat "$BF_KEY" 2>/dev/null)" = "$_bf_key" ]; then
         return 0
     fi
@@ -594,9 +610,33 @@ backfill_progress() {
     #   书名空格/副标题差异即 MISS → 旧行进度的 st 滞留 reading → 同一本书「在读/读完」双计。
     # v2.5.x：cdeKey 归一化（去'-'+大写）——侧载书 TSV book_id 来自文件名 hex，与 cc.db cdeKey
     #   大小写/连字符不一致会 MISS；与封面链路 upper(replace(...)) 同口径。
+    # v2.5-fix2：SQL 列名改用全局探测到的 $CC_ASIN_COL / $CC_TITLE_COL（真机 ASIN=p_cdeKey）。
+    #   WHERE 用 OR：p_cdeKey 为 NULL 的侧载书也放进结果集，交给下面 awk 的书名路线兜底
+    #   （旧版 WHERE key IS NOT NULL 会把这类书整行排除，即使书名能匹配也校不回来）。
+    #   查询失败不再直接 return 0（那会让整个回填静默作废），改为降级：只按书名再试一次。
+    _bf_keyexpr="''"; _bf_titleexpr="''"; _bf_where="1=0"
+    if [ -n "$CC_ASIN_COL" ]; then
+        _bf_keyexpr="upper(replace(coalesce($CC_ASIN_COL,''),'-',''))"
+        _bf_where="$CC_ASIN_COL IS NOT NULL"
+    fi
+    if [ -n "$CC_TITLE_COL" ]; then
+        _bf_titleexpr="coalesce(replace(replace(coalesce($CC_TITLE_COL,''),char(9),' '),char(10),' '),'')"
+        if [ "$_bf_where" = "1=0" ]; then
+            _bf_where="$CC_TITLE_COL IS NOT NULL"
+        else
+            _bf_where="($_bf_where OR $CC_TITLE_COL IS NOT NULL)"
+        fi
+    fi
     sqlite3 -readonly -separator "$TAB" "$CC_DB" \
-        "SELECT upper(replace(cdeKey,'-','')), replace(replace(p_titles_0_nominal,char(9),' '),char(10),' '), CAST(p_percentFinished+0.5 AS INTEGER) FROM Entries WHERE cdeKey IS NOT NULL AND p_percentFinished>=0 AND p_percentFinished<=100;" \
-        > "$PROGRESS_CACHE" 2>/dev/null || return 0
+        "SELECT $_bf_keyexpr, $_bf_titleexpr, CAST(p_percentFinished+0.5 AS INTEGER) FROM Entries WHERE $_bf_where AND p_percentFinished>=0 AND p_percentFinished<=100;" \
+        > "$PROGRESS_CACHE" 2>/dev/null && [ -s "$PROGRESS_CACHE" ] || {
+        # 降级：key 列仍不可用时，仅凭书名回填（v2.5 之前的行为，至少对 ASIN 书有效）
+        if [ -n "$CC_TITLE_COL" ]; then
+            sqlite3 -readonly -separator "$TAB" "$CC_DB" \
+                "SELECT '', coalesce(replace(replace(coalesce($CC_TITLE_COL,''),char(9),' '),char(10),' '),''), CAST(p_percentFinished+0.5 AS INTEGER) FROM Entries WHERE $CC_TITLE_COL IS NOT NULL AND p_percentFinished>=0 AND p_percentFinished<=100;" \
+                > "$PROGRESS_CACHE" 2>/dev/null
+        fi
+    }
     [ -s "$PROGRESS_CACHE" ] || return 0
     awk -F"$TAB" -v map="$PROGRESS_CACHE" '
     function norm(s){ gsub(/-/,"",s); return toupper(s) }
@@ -608,9 +648,13 @@ backfill_progress() {
         else if(NF>=6){ t=$4; prog=$6; st=$5 }
         else if(NF>=4){ t=$4; prog=""; st="" }
         else { print; next }
-        np=""; if(norm($2) in pctk) np=pctk[norm($2)]; if(np=="" && (t in pctn)) np=pctn[t]; if(np!=""){ prog=np }
+        np=""; if(norm($2) in pctk) np=pctk[norm($2)]; if(np=="" && (t in pctn)) np=pctn[t]
+        # v2.5.2-fix：进度只升不降（cc.db 可能滞后/命中的是旧行），已 finished 的记录永不降级；
+        #   读完阈值 99（原始值 >=98.5）——正常读到最后一页的 98.5~99.x 不再被判成在读。
+        if(np!="" && np+0 > prog+0) prog=np
         if(prog=="") prog=0; if(prog!~/^[0-9]+$/) prog=0
-        st=(prog+0>=100)?"finished":"reading"
+        if(st!="finished" && prog+0>=99) st="finished"
+        if(st=="") st="reading"
         printf "%s\t%s\t%s\t%s\t%s\t%s%s\n", $1,$2,$3,t,st,prog,extra
     }' "$DATA" > "$DATA.tmp" && mv "$DATA.tmp" "$DATA"
     rm -f "$PROGRESS_CACHE"
@@ -623,9 +667,12 @@ backfill_progress
 CC_PROG="$BASE/.cc_prog.tsv"
 dump_cc_progress() {
     if command -v sqlite3 >/dev/null 2>&1 && [ -r "$CC_DB" ]; then
+        # v2.5-fix2：列名用全局探测值（真机 p_cdeKey）。旧版写死 cdeKey → 真机恒失败 → 恒空文件，
+        #   指标页「读完」的 cc.db 兜底等于没加。
         sqlite3 -readonly -separator "$TAB" "$CC_DB" \
-            "SELECT upper(replace(cdeKey,'-','')), CAST(p_percentFinished+0.5 AS INTEGER) FROM Entries WHERE cdeKey IS NOT NULL AND p_percentFinished>=0 AND p_percentFinished<=100;" \
-            > "$CC_PROG.tmp" 2>/dev/null && mv "$CC_PROG.tmp" "$CC_PROG" 2>/dev/null || : > "$CC_PROG"
+            "SELECT upper(replace(coalesce($CC_ASIN_COL,''),'-','')), CAST(p_percentFinished+0.5 AS INTEGER) FROM Entries WHERE $CC_ASIN_COL IS NOT NULL AND p_percentFinished>=0 AND p_percentFinished<=100;" \
+            > "$CC_PROG.tmp" 2>/dev/null && [ -s "$CC_PROG.tmp" ] && mv "$CC_PROG.tmp" "$CC_PROG" 2>/dev/null || : > "$CC_PROG"
+        rm -f "$CC_PROG.tmp" 2>/dev/null
     else
         : > "$CC_PROG"
     fi
@@ -656,7 +703,7 @@ CALC_CACHE="$BASE/.calc_cache"
 _calc_n=$(wc -l < "$DATA" 2>/dev/null | tr -d ' ')
 # v2.5.x：key 追加 cc.db(mtime+size)——仅进度变化而 tsv 行数未变时（如读完只更新 cc.db）也能失效重算
 _calc_cc=$(stat -c '%Y %s' "$CC_DB" 2>/dev/null || stat -f '%m %z' "$CC_DB" 2>/dev/null)
-_calc_key="${hyear}|${_calc_n}|${TS}|${_calc_cc}"
+_calc_key="d3|${hyear}|${_calc_n}|${TS}|${_calc_cc}"   # v2.5-fix2：d3=列名修复后回填首次真正落地，强制重算（行数不变也能作废旧缓存）
 if [ -f "$CALC_CACHE" ] && [ "$(sed -n '1{s/^#K|//;p;q}' "$CALC_CACHE" 2>/dev/null)" = "$_calc_key" ]; then
     calc=$(sed -n '2p' "$CALC_CACHE" 2>/dev/null)
 else
@@ -688,7 +735,10 @@ BEGIN {
     # v2.5.x：cc.db 兜底——取 TSV 与 cc.db 进度的较大值（进度单调不回退）
     _cp=(norm(bid) in cpct)?cpct[norm(bid)]:0
     if(_cp>prog){ prog=_cp }
-    isfin=(prog>=100 || st=="finished")
+    # v2.5.2-fix：读完阈值 99（不是 ==100）。p_percentFinished = 最后停留位置/内容总长，
+    #   正常读到最后一页时停在最后一页起点，通常是 98.5~99.x；只有拖进度条到末尾才是 100.0。
+    #   此处 prog 已由 SQL CAST(+0.5) 取整，故 >=99 等价于原始值 >=98.5。
+    isfin=(prog>=99 || st=="finished")
     n2=split(dstr, dd, "-"); dy=dd[1]+0; dm=dd[2]+0; ddj=dd[3]+0
     d_jd=jd(dy,dm,ddj)
     # v2.4.0：归档行（NF>=7）展开当月阅读日清单 → 天数/streak 逐日精确还原
@@ -700,7 +750,16 @@ BEGIN {
         idx=d_jd-ws_jd
         if(idx>=0 && idx<=6) sec7[idx]+=sec
     }
-    if(substr(dstr,1,7)==month_ym) sec_month+=sec
+    if(substr(dstr,1,7)==month_ym){
+        sec_month+=sec
+        # v2.5.2-fix：本月日均分母 = 本月实际阅读天数（有阅读记录的不同日期数）
+        if(ndl>0){
+            for(di=1;di<=ndl;di++){
+                fday=sprintf("%s-%02d", substr(dstr,1,7), dlist[di]+0)
+                if(!(fday in seen_mday)){ seen_mday[fday]=1; month_days++ }
+            }
+        } else if(!(dstr in seen_mday)){ seen_mday[dstr]=1; month_days++ }
+    }
     if(substr(dstr,1,4)==year){
         sec_year+=sec
         if(ndl>0){
@@ -710,19 +769,23 @@ BEGIN {
             }
         } else if(!(dstr in seen_day)){ seen_day[dstr]=1; days_year++ }
         # v2.5：在读/读完按书名归并（与 rank 同口径）
+        # v2.5.2-fix：改为记录「最终状态」——旧版逐行累加，同一本书读到 99 后会同时进
+        #   在读与读完两个计数（指标页出现 在读+读完 > 总书数）。现在只登记书目，END 统一互斥计数。
         tkey=$4; if(tkey=="") tkey=bid
-        if(isfin){ if(!(tkey in fin_seen)){ fin_seen[tkey]=1; fb++ } }
-        else { if(!(tkey in rb_seen)){ rb_seen[tkey]=1; rb++ } }
+        if(!(tkey in tseen)){ tseen[tkey]=1; tlist[++tn]=tkey }
+        if(isfin) tfin[tkey]=1
     }
     # v2.4.0：streak 改 hash 直查（旧版 read_jd 数组+嵌套线性扫 O(连续天数×阅读天数)）
     read_jd_set[d_jd]=1
     for(di=1;di<=ndl;di++) read_jd_set[jd(dy,dm,dlist[di]+0)]=1
 }
 END {
+    # v2.5.2-fix：在读/读完按书目最终状态互斥计数（读完优先）
+    for(ti=1;ti<=tn;ti++){ if(tfin[tlist[ti]]) fb++; else rb++ }
     streak=0
     if(today_jd in read_jd_set) cur=today_jd; else cur=today_jd-1
     while((cur) in read_jd_set){ streak++; cur-- }
-    avg=(tdd>0) ? int(sec_month/tdd) : 0
+    avg=(month_days>0) ? int(sec_month/month_days) : 0
     sec7str=""
     for(i=0;i<7;i++){ if(i>0) sec7str=sec7str ","; sec7str=sec7str sec7[i] }
     # R39: 末尾新增 sec_month（本月累计秒数 = 本月时长）
@@ -926,7 +989,7 @@ render_ranking() {
         _cc_sz=$(wc -c < /var/local/cc.db 2>/dev/null | tr -d ' ')
         [ -z "$_cc_sz" ] && _cc_sz=0
         # v2.3.32：缓存格式版本 2（空字段占位）——旧版缓存（无占位）key 不匹配 → 自动重建，防渲染错位
-        _key="v3|$RANK_SORT|$_tsv_n|$_meta_n|$_cc_sz|$TS"   # v2.5：v3=日均口径改末读日定格，旧缓存自动作废
+        _key="v5|$RANK_SORT|$_tsv_n|$_meta_n|$_cc_sz|$TS"   # v2.5-fix2：v5=列名修复后回填首次真正落地，强制重建（行数不变也作废旧缓存）
         _hit=0
         # v2.3.32：HIT 需聚合缓存 + 作者缓存 + 两张封面映射齐全，任一缺失 → MISS 重建
         if [ -f "$RANK_CACHE" ] && [ -f "$CC_ALL" ] && [ -f "$COVER_MAP" ] && [ -f "$UUID_MAP" ]; then
@@ -969,9 +1032,10 @@ render_ranking() {
         #   主 awk 读前 4 列（作者+进度）；渲染封面读第 5/6 列（thumb/uuid）——v2.3.13 封面权威来源不变。
         #   列名先 PRAGMA 探测（不同固件 Entries 列名不同），再动态构造 SELECT。
         if command -v sqlite3 >/dev/null 2>&1 && [ -r "/var/local/cc.db" ]; then
-            COLS=$(sqlite3 "/var/local/cc.db" "PRAGMA table_info(Entries)" 2>/dev/null | awk -F'|' '{print $2}')
-            CDE=$(printf '%s\n' "$COLS" | grep -ixE 'cdeKey|p_cdeKey|asin' | head -1)
-            [ -z "$CDE" ] && CDE="cdeKey"
+            COLS="$CC_COLS"
+            [ -n "$COLS" ] || COLS=$(sqlite3 "/var/local/cc.db" "PRAGMA table_info(Entries)" 2>/dev/null | awk -F'|' '{print $2}')
+            CDE="${CC_ASIN_COL:-$(printf '%s\n' "$COLS" | grep -ixE 'cdeKey|p_cdeKey|asin' | head -1)}"
+            [ -z "$CDE" ] && CDE="p_cdeKey"
             AUTHOR_COL=$(printf '%s\n' "$COLS" | grep -ixE 'p_credits_0_name|p_credits_0_nominal|p_credits_0_name_display' | head -1)
             [ -z "$AUTHOR_COL" ] && AUTHOR_COL=$(printf '%s\n' "$COLS" | grep -ixE 'p_credits_0_name_collation|p_credits_0_name_sort' | head -1)
             [ -z "$AUTHOR_COL" ] && AUTHOR_COL=$(printf '%s\n' "$COLS" | grep -iE 'credit|author' | head -1)
@@ -1152,6 +1216,7 @@ render_ranking() {
                 if (length(dt) == 10) {
                     # v2.4.0：归档行 date=当月最后阅读日 → 开始日期取日清单最小日，最近日期照旧取行 date
                     fdt_c = dt
+                    ndl = 0
                     if (NF >= 7 && $7 != "") {
                         ndl = split($7, dlist, ",")
                         md = 32
@@ -1160,6 +1225,17 @@ render_ranking() {
                     }
                     if (!(title in fdT) || fdt_c < fdT[title]) fdT[title] = fdt_c
                     if (!(title in ldT) || dt > ldT[title]) { ldT[title] = dt; rep[title] = bid }
+                    # v2.5.2-fix：日均分母改「实际阅读天数」——只数真正有阅读记录(sec>0)的日期并去重；
+                    #   归档行(第7列日清单)按清单逐日展开；同名书跨 key 并集（与秒数归并同口径）。
+                    if (ndl > 0) {
+                        for (di = 1; di <= ndl; di++) {
+                            dk = title SUBSEP substr($1, 1, 7) sprintf("-%02d", dlist[di] + 0)
+                            if (!(dk in rdseen)) { rdseen[dk] = 1; rdays[title]++ }
+                        }
+                    } else {
+                        dk = title SUBSEP dt
+                        if (!(dk in rdseen)) { rdseen[dk] = 1; rdays[title]++ }
+                    }
                 }
                 if (NF >= 6 && $6 != "") pr[bid] = $6 + 0
             }
@@ -1174,11 +1250,9 @@ render_ranking() {
                     if (f == "" && (rb in fo_iso)) f = fo_iso[rb]
                     if (f == "") f = today
                     fd_eff[i] = f
-                    fn = dnum(f)
-                    # v2.5：日均分母 = 末读日−首读日+1（末读日=tsv 最后阅读日 ldT，非今天）→ 读完的书日均定格
-                    ln = (tk in ldT) ? dnum(ldT[tk]) : 0
-                    if (ln < fn) ln = fn
-                    days = (fn > 0 && ln > 0) ? (ln - fn + 1) : 1
+                    # v2.5.2-fix：日均分母 = 实际阅读天数（tsv 中有阅读记录的不同日期数，含归档日清单）。
+                    #   旧 v2.5 用「末读日−首读日+1」= 日历跨度，断更/闲置日被计入 → 日均被摊薄。
+                    days = (tk in rdays && rdays[tk] > 0) ? rdays[tk] : 1
                     if (days < 1) days = 1
                     daily_arr[i] = int(dur_arr[i] / days)
                     # v2.5.x：进度取 TSV 与 cc.db 的较大值（进度单调不回退）——旧版 TSV 非 0 即优先，

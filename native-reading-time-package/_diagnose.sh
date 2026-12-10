@@ -87,9 +87,18 @@ echo "【10. 封面缩略图检查（定位「封面拿不到」）】"
 echo "  sqlite3: $(command -v sqlite3 2>/dev/null || echo NOT_FOUND)"
 echo "  cc.db 可读: $([ -r /var/local/cc.db ] && echo YES || echo NO)"
 if command -v sqlite3 >/dev/null 2>&1 && [ -r /var/local/cc.db ]; then
-    echo "  cc.db Entries 有 cdeKey 的书（前 5 本）:"
+    # v2.5-fix2：ASIN 列名先探测（真机为 p_cdeKey，无 cdeKey）——旧版写死 cdeKey 在此恒报
+    #   no such column，诊断为「0 本书」会把排查引向错误方向。
+    _d_cols="$(sqlite3 /var/local/cc.db "PRAGMA table_info(Entries)" 2>/dev/null | awk -F'|' '{print $2}')"
+    echo "  Entries 列名: $(printf '%s' "$_d_cols" | tr '\n' ' ')"
+    _d_key="$(printf '%s\n' "$_d_cols" | grep -ixE 'cdeKey|p_cdeKey|asin' | head -1)"
+    [ -n "$_d_key" ] || _d_key="p_cdeKey"
+    _d_title="$(printf '%s\n' "$_d_cols" | grep -ixE 'p_titles_0_nominal|p_titles_0|title' | head -1)"
+    [ -n "$_d_title" ] || _d_title="p_titles_0_nominal"
+    echo "  cc.db Entries 有 ASIN(${_d_key}) 的书（前 5 本）:"
     sqlite3 -readonly -noheader "/var/local/cc.db" \
-        "SELECT cdeKey, substr(coalesce(p_titles_0_nominal,''),1,20) FROM Entries WHERE cdeKey IS NOT NULL LIMIT 5" 2>/dev/null | awk '{printf "    | %s\n", $0}'
+        "SELECT ${_d_key}, substr(coalesce(${_d_title},''),1,20) FROM Entries WHERE ${_d_key} IS NOT NULL LIMIT 5" 2>/dev/null | awk '{printf "    | %s\n", $0}'
+    unset _d_cols _d_key _d_title
 fi
 echo "  缩略图目录 /mnt/us/system/thumbnails/ 是否存在: $([ -d /mnt/us/system/thumbnails ] && echo YES || echo NO)"
 if [ -d /mnt/us/system/thumbnails ]; then

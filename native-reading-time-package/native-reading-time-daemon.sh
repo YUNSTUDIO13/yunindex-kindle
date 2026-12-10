@@ -1,6 +1,7 @@
 #!/bin/sh
 #
 # Kindle 原生阅读时长守护进程 v2.3
+# 包版本 v2.5.4（2026-12-10）：cc.db 列名探测（真机 p_cdeKey）+ 读完阈值 99 + 关书/切书强制真查进度。
 # 事件驱动省电：熄屏/亮屏用 lipc-wait-event 纯事件（零轮询），阅读中每 120s 低频兜底抓"关书不熄屏"，
 #   非阅读亮屏 30s 轮询抓"开书"；启动时自动探测 goingToScreenSaver，不存在则降级回 sleep 轮询（绝不忙循环）
 # 修复版：
@@ -15,6 +16,19 @@ STATE="$BASE/state"
 REPORT="$BASE/阅读时长统计.txt"
 LOG="$BASE/service.log"
 CC_DB="/var/local/cc.db"
+# v2.5-fix2：Entries 列名一次性探测（常驻内存，后续每次查询零额外进程）。
+#   背景：真机 KPW6/Vera 5.19.03 的 ASIN 列名是 p_cdeKey，**没有 cdeKey**（CHANGELOG 16.1 真机
+#   日志「no such column: cdeKey」实证）。旧版 book_progress ① 写死 cdeKey → 真机恒失败，
+#   每次查进度先白跑两次 sqlite3 再退到书名等值兜底；侧载书/书名有差异即进度空。
+CC_ASIN_COL=""; CC_TITLE_COL=""
+if command -v sqlite3 >/dev/null 2>&1 && [ -r "$CC_DB" ]; then
+    _cc_cols="$(sqlite3 "$CC_DB" "PRAGMA table_info(Entries)" 2>/dev/null | awk -F'|' '{print $2}')"
+    CC_ASIN_COL="$(printf '%s\n' "$_cc_cols" | grep -ixE 'cdeKey|p_cdeKey|asin' | head -1)"
+    CC_TITLE_COL="$(printf '%s\n' "$_cc_cols" | grep -ixE 'p_titles_0_nominal|p_titles_0|title' | head -1)"
+    unset _cc_cols
+fi
+[ -n "$CC_ASIN_COL" ] || CC_ASIN_COL="p_cdeKey"
+[ -n "$CC_TITLE_COL" ] || CC_TITLE_COL="p_titles_0_nominal"
 READING_INTERVAL=60
 ACTIVE_INTERVAL=30
 LOCKED_INTERVAL=60
@@ -78,22 +92,22 @@ book_progress() {
     p=""
     # ① 优先 cdeKey（book_id）匹配——归一化（去'-'+大写）后比对，与封面链路同口径，
     #   避免侧载书 book_id（文件名 hex）与 cc.db cdeKey 大小写/连字符差异导致 MISS
-    if [ -n "$id" ]; then
+    if [ -n "$id" ] && [ -n "$CC_ASIN_COL" ]; then
         eid="$(printf '%s' "$id" | tr -d '-' | tr 'a-z' 'A-Z' | sed "s/'/''/g")"
         for _opt in "-readonly" ""; do
             [ -n "$p" ] && break
             p="$(sqlite3 $_opt -noheader "$CC_DB" \
-                "SELECT CAST(p_percentFinished+0.5 AS INTEGER) FROM Entries WHERE upper(replace(cdeKey,'-',''))='$eid' LIMIT 1" 2>/dev/null | tr -d '[:space:]')"
+                "SELECT CAST(p_percentFinished+0.5 AS INTEGER) FROM Entries WHERE upper(replace($CC_ASIN_COL,'-',''))='$eid' LIMIT 1" 2>/dev/null | tr -d '[:space:]')"
             case "$p" in ''|*[!0-9]*) p="";; esac
         done
     fi
     # ② 书名兜底
-    if [ -z "$p" ] && [ -n "$t" ]; then
+    if [ -z "$p" ] && [ -n "$t" ] && [ -n "$CC_TITLE_COL" ]; then
         et="$(printf '%s' "$t" | sed "s/'/''/g")"
         for _opt in "-readonly" ""; do
             [ -n "$p" ] && break
             p="$(sqlite3 $_opt -noheader "$CC_DB" \
-                "SELECT CAST(p_percentFinished+0.5 AS INTEGER) FROM Entries WHERE p_titles_0_nominal='$et' LIMIT 1" 2>/dev/null | tr -d '[:space:]')"
+                "SELECT CAST(p_percentFinished+0.5 AS INTEGER) FROM Entries WHERE $CC_TITLE_COL='$et' LIMIT 1" 2>/dev/null | tr -d '[:space:]')"
             case "$p" in ''|*[!0-9]*) p="";; esac
         done
     fi
@@ -164,7 +178,10 @@ flush() {
         fi
         prog="$_prog_val"
         st="reading"
-        [ "$prog" = "100" ] && st="finished"
+        # v2.5.2-fix：读完阈值 99，不再要求恰好 100。p_percentFinished = 最后停留位置/内容总长，
+        #   正常读到最后一页停在最后一页起点 → 98.5~99.x；只有拖到内容末端才是 100.0。
+        #   book_progress 已 CAST(+0.5) 取整，故 >=99 等价于原始值 >=98.5。
+        if [ -n "$prog" ] && [ "$prog" -ge 99 ]; then st="finished"; fi
         # v2.5：写成功才清零——旧版 `|| true` 后无条件清零，USB 占用/磁盘满时整段静默丢账
         if printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$bucket_date" "$bucket_id" "$bucket" "$bucket_title" "$st" "$prog" >> "$DATA" 2>/dev/null; then
             bucket=0; bucket_id=""; bucket_title=""; bucket_date=""
